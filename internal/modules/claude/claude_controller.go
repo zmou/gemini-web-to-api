@@ -7,6 +7,7 @@ import (
 
 	common "gemini-web-to-api/internal/commons/utils"
 	"gemini-web-to-api/internal/modules/claude/dto"
+	"gemini-web-to-api/internal/modules/providers"
 	"gemini-web-to-api/internal/server"
 
 	"github.com/gofiber/fiber/v3"
@@ -120,7 +121,9 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 				return common.SendSSEChunk(w, h.log, ev.Type, ev) == nil
 			})
 			if err != nil {
-				h.log.Error("GenerateMessageStream failed", zap.Error(err), zap.String("model", req.Model))
+				if providers.AsCircuitOpen(err) == nil {
+					h.log.Error("GenerateMessageStream failed", zap.Error(err), zap.String("model", req.Model))
+				}
 				errEv := dto.StreamEvent{
 					Type: "error",
 					Error: &dto.Error{
@@ -141,6 +144,9 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 
 	response, err := h.service.GenerateMessage(ctx, req)
 	if err != nil {
+		if blocked := providers.AsCircuitOpen(err); blocked != nil {
+			return server.SendCircuitOpen(c, blocked)
+		}
 		h.log.Error("GenerateMessage failed", zap.Error(err), zap.String("model", req.Model))
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"type":  "error",

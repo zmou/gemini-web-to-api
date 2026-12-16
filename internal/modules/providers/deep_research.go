@@ -362,6 +362,9 @@ func (c *Client) DeepResearch(ctx context.Context, query string, opts ...DeepRes
 
 		sub, err := c.researchSubQuestion(ctx, q, cfg.Language, model)
 		if err != nil {
+			if blocked := AsCircuitOpen(err); blocked != nil {
+				return nil, blocked
+			}
 			c.log.Warn("Sub-question research failed, skipping", zap.Error(err))
 			continue
 		}
@@ -515,6 +518,10 @@ func (c *Client) DeepResearchStream(ctx context.Context, query string, cb Progre
 
 		sub, err := c.researchSubQuestion(ctx, q, cfg.Language, model)
 		if err != nil {
+			if blocked := AsCircuitOpen(err); blocked != nil {
+				emit(DeepResearchEvent{Event: EventTypeError, Error: blocked.Error()})
+				return blocked
+			}
 			c.log.Warn("Sub-question failed in stream", zap.Error(err))
 			continue
 		}

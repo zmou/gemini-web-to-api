@@ -5,6 +5,30 @@ import (
 	"testing"
 )
 
+func TestCircuitBreakerSettings(t *testing.T) {
+	t.Setenv("GEMINI_COOKIES", "__Secure-1PSID=fake; __Secure-1PSIDTS=fake-ts")
+	for _, tc := range []struct {
+		first, maximum     string
+		wantFirst, wantMax int
+	}{
+		{"", "", 120, 900}, {"0", "300", 0, 300}, {"32", "200", 32, 200},
+		{"-1", "0", 120, 900}, {"bad", "-1", 120, 900}, {"1000", "bad", 1000, 1000},
+		{"200", "100", 200, 200}, {"9223372037", "9223372036854775807", 120, 900},
+	} {
+		t.Run(tc.first+"/"+tc.maximum, func(t *testing.T) {
+			t.Setenv("GEMINI_CIRCUIT_BREAKER_SECONDS", tc.first)
+			t.Setenv("GEMINI_CIRCUIT_BREAKER_MAX_SECONDS", tc.maximum)
+			cfg, err := New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Gemini.CircuitBreakerSeconds != tc.wantFirst || cfg.Gemini.CircuitBreakerMaxSeconds != tc.wantMax {
+				t.Fatalf("cooldown = %d/%d, want %d/%d", cfg.Gemini.CircuitBreakerSeconds, cfg.Gemini.CircuitBreakerMaxSeconds, tc.wantFirst, tc.wantMax)
+			}
+		})
+	}
+}
+
 func TestNewVideoTimeoutMinutes(t *testing.T) {
 	for value, want := range map[string]int{
 		"":    defaultGeminiVideoTimeoutMinutes,

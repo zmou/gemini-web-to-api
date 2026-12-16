@@ -2,9 +2,11 @@ package configs
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -58,6 +60,9 @@ type GeminiConfig struct {
 	// not. 0 disables the gap.
 	MinGapMs int
 	MaxGapMs int
+	// A zero initial cooldown disables the verification circuit breaker.
+	CircuitBreakerSeconds    int
+	CircuitBreakerMaxSeconds int
 }
 
 type ClaudeConfig struct {
@@ -138,6 +143,17 @@ func New() (*Config, error) {
 		cfg.Gemini.VideoTimeoutMinutes = maxGeminiVideoTimeoutMinutes
 	}
 	cfg.Gemini.MaxRetries = getEnvInt("GEMINI_MAX_RETRIES", defaultGeminiMaxRetries)
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
+	first := getEnvInt("GEMINI_CIRCUIT_BREAKER_SECONDS", 120)
+	if first < 0 || int64(first) > maxSeconds {
+		first = 120
+	}
+	limit := getEnvInt("GEMINI_CIRCUIT_BREAKER_MAX_SECONDS", 900)
+	if limit <= 0 || int64(limit) > maxSeconds {
+		limit = 900
+	}
+	cfg.Gemini.CircuitBreakerSeconds = first
+	cfg.Gemini.CircuitBreakerMaxSeconds = max(first, limit)
 	cfg.Gemini.Temporary = getEnvBool("GEMINI_TEMPORARY", false)
 	// Unset or invalid values use the defaults; 0 or a negative value disables.
 	cfg.Gemini.FirstResponseTimeoutSeconds = max(getEnvInt("GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS", defaultGeminiFirstResponseTimeoutSeconds), 0)

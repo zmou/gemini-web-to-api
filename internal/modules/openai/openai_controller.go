@@ -80,6 +80,9 @@ func (h *OpenAIController) HandleModel(c fiber.Ctx) error {
 // logRequestError logs a failed request. A model the account does not offer is
 // the caller's mistake (HTTP 400), so it is logged without an error stack trace.
 func (h *OpenAIController) logRequestError(msg string, err error, model string) {
+	if providers.AsCircuitOpen(err) != nil {
+		return // the breaker logs transitions, not individual refusals
+	}
 	var modelErr *providers.ModelSelectionError
 	if errors.As(err, &modelErr) {
 		if modelErr.Unavailable {
@@ -98,6 +101,9 @@ func (h *OpenAIController) logRequestError(msg string, err error, model string) 
 }
 
 func openAIRequestError(c fiber.Ctx, err error) error {
+	if blocked := providers.AsCircuitOpen(err); blocked != nil {
+		return server.SendCircuitOpen(c, blocked)
+	}
 	var modelErr *providers.ModelSelectionError
 	if errors.As(err, &modelErr) {
 		if modelErr.Unavailable {
@@ -259,6 +265,9 @@ func (h *OpenAIController) HandleCreateVideo(c fiber.Ctx) error {
 	}
 	video, err := h.service.CreateVideo(req)
 	if err != nil {
+		if blocked := providers.AsCircuitOpen(err); blocked != nil {
+			return server.SendCircuitOpen(c, blocked)
+		}
 		h.log.Warn("CreateVideo failed", zap.Error(err), zap.String("model", req.Model))
 		return videoRequestError(c, err)
 	}
@@ -380,6 +389,9 @@ func (h *OpenAIController) HandleSpeech(c fiber.Ctx) error {
 	defer cancel()
 	data, mimeType, err := h.service.CreateSpeech(ctx, req)
 	if err != nil {
+		if blocked := providers.AsCircuitOpen(err); blocked != nil {
+			return server.SendCircuitOpen(c, blocked)
+		}
 		h.log.Warn("CreateSpeech (music) failed", zap.Error(err), zap.String("model", req.Model))
 		return musicRequestError(c, err)
 	}

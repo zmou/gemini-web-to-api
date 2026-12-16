@@ -6,6 +6,6 @@ import (
 
 var Module = fx.Options(
 	fx.Provide(NewGeminiWebToAPI),
-	fx.Provide(NewInferenceGuard),
+	fx.Provide(newGuardWithCircuitBreaker),
 	fx.Invoke(RegisterFiberLifecycle),
 )

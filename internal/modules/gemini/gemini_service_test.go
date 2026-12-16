@@ -17,6 +17,39 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestCircuitBreakerGeminiResponses(t *testing.T) {
+	client := providers.NewVideoTestClient([]providers.ModelInfo{{ID: "gemini-flash"}}, nil)
+	defer client.Close()
+	service := NewGeminiService(client, zap.NewNop())
+	service.generate = func(context.Context, string, ...providers.GenerateOption) (*providers.Response, error) {
+		return nil, &providers.CircuitOpenError{RetryAfter: 108}
+	}
+	h := NewGeminiController(service, zap.NewNop())
+	defer h.Close()
+	app := fiber.New()
+	h.Register(app.Group("/gemini/v1beta"))
+	for _, action := range []string{"generateContent", "streamGenerateContent", "streamGenerateContent?alt=sse"} {
+		req := httptest.NewRequest("POST", "/gemini/v1beta/models/gemini-flash:"+action, strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(body), "108 seconds") {
+			t.Fatalf("missing wait: %s", body)
+		}
+		if action == "generateContent" {
+			if resp.StatusCode != 503 || resp.Header.Get("Retry-After") != "108" || !strings.Contains(string(body), `"code":"google_verification_required"`) {
+				t.Fatalf("got %d %s", resp.StatusCode, body)
+			}
+		} else if resp.StatusCode != 200 || strings.HasPrefix(string(body), "data:") != strings.HasSuffix(action, "alt=sse") {
+			t.Fatalf("invalid stream: %d %s", resp.StatusCode, body)
+		}
+	}
+}
+
 func TestGeminiBuildPrompt(t *testing.T) {
 	service := &GeminiService{log: zap.NewNop()}
 

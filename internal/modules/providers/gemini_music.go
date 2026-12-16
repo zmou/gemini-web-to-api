@@ -304,7 +304,7 @@ func (c *Client) GenerateMusic(ctx context.Context, prompt, model string, config
 	response, err := c.GenerateContent(ctx, prompt, WithModel(model), WithMusicGeneration(config))
 	if err != nil {
 		var modelErr *ModelSelectionError
-		if errors.As(err, &modelErr) {
+		if errors.As(err, &modelErr) || AsCircuitOpen(err) != nil {
 			return nil, err
 		}
 		return nil, &VideoError{Code: VideoErrorUpstream, Message: "Gemini could not start music generation: " + err.Error()}

@@ -19,6 +19,49 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestCircuitBreakerOpenAIResponses(t *testing.T) {
+	for _, mode := range []string{"chat", "stream", "json-repair"} {
+		t.Run(mode, func(t *testing.T) {
+			service := newToolBridgeTestService(t, &fakeGemini{})
+			calls := 0
+			service.generate = func(context.Context, string, ...providers.GenerateOption) (*providers.Response, error) {
+				calls++
+				if mode == "json-repair" && calls == 1 {
+					return &providers.Response{Text: "malformed"}, nil
+				}
+				return nil, &providers.CircuitOpenError{RetryAfter: 108}
+			}
+			app := fiber.New()
+			NewOpenAIController(service, zap.NewNop()).Register(app.Group("/openai/v1"))
+			body := `{"model":"gemini-3.6-flash","messages":[{"role":"user","content":"hello"}]`
+			switch mode {
+			case "stream":
+				body += `,"stream":true`
+			case "json-repair":
+				body += `,"response_format":{"type":"json_object"}`
+			}
+			req := httptest.NewRequest("POST", "/openai/v1/chat/completions", strings.NewReader(body+"}"))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			data, _ := io.ReadAll(resp.Body)
+			if !bytes.Contains(data, []byte("108 seconds")) {
+				t.Fatalf("missing wait: %s", data)
+			}
+			if mode == "stream" {
+				if resp.StatusCode != 200 || !bytes.Contains(data, []byte("data: [DONE]")) {
+					t.Fatalf("invalid stream: %s", data)
+				}
+			} else if resp.StatusCode != 503 || resp.Header.Get("Retry-After") != "108" {
+				t.Fatalf("got %d %s", resp.StatusCode, data)
+			}
+		})
+	}
+}
+
 func TestOpenAIToolBridgeParsing(t *testing.T) {
 	service := &OpenAIService{log: zap.NewNop()}
 

@@ -191,7 +191,10 @@ func (s *OpenAIService) CreateChatCompletion(ctx context.Context, req dto.ChatCo
 	// JSON mode applies to a text reply only: when the model called a tool, the
 	// tool bridge has already shaped the reply the client asked for.
 	if jsonMode && len(message.ToolCalls) == 0 && message.Content != "" {
-		message.Content = s.ensureJSONReply(req, prompt, message.Content, jsonSchema, regenerate)
+		message.Content, err = s.ensureJSONReply(req, prompt, message.Content, jsonSchema, regenerate)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Markdown links after the JSON would break the shape a response_format

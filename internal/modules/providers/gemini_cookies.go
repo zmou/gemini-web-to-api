@@ -36,7 +36,7 @@ const (
 	// CookieUpdateApplied means the pushed cookies passed validation and are
 	// now in use.
 	CookieUpdateApplied CookieUpdateStatus = "updated"
-	// CookieUpdateNoop means the pushed __Secure-1PSIDTS is already in use, so
+	// CookieUpdateNoop means the pushed login cookie pair is already in use, so
 	// nothing was validated or changed.
 	CookieUpdateNoop CookieUpdateStatus = "noop"
 )
@@ -93,7 +93,7 @@ type CookieStatus struct {
 // observe a half-updated pair. Validation failures leave the current session
 // untouched.
 //
-// Pushing the __Secure-1PSIDTS of a healthy live session returns a no-op:
+// Pushing the same login cookie pair for a healthy live session returns a no-op:
 // browser extensions push on every cookie change and that must not turn into a
 // burst of Google session checks. An unhealthy session is checked again, so
 // re-pushing it can recover it.
@@ -119,12 +119,13 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	defer c.sessionMu.Unlock()
 
 	c.cookies.mu.RLock()
+	currentPSID := c.cookies.Secure1PSID
 	currentPSIDTS := c.cookies.Secure1PSIDTS
 	currentUpdatedAt := c.cookies.UpdatedAt
 	currentSource := c.cookies.Source
 	c.cookies.mu.RUnlock()
 
-	if psidts == currentPSIDTS && c.IsHealthy() {
+	if psid == currentPSID && psidts == currentPSIDTS && c.IsHealthy() {
 		c.log.Debug("Cookie update skipped; __Secure-1PSIDTS is already in use",
 			zap.String("source", CookieSourceAdminAPI))
 		return CookieUpdateResult{
@@ -163,6 +164,9 @@ func (c *Client) UpdateCookies(ctx context.Context, cookieHeader string) (Cookie
 	// header also replaces GEMINI_COOKIES as the base of later refreshes, or
 	// the next one would bring back the old SID/SAPISID next to the new pair.
 	c.mu.Lock()
+	if psid != currentPSID {
+		c.breaker.resetSession()
+	}
 	c.configuredCookieHeader = stripBlockedCookies(header)
 	if probe != nil {
 		// The probe's header already carries the cookies Google set while

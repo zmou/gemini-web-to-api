@@ -314,7 +314,7 @@ func (c *Client) GenerateVideo(ctx context.Context, prompt, model string, aspect
 	response, err := c.GenerateContent(ctx, prompt, WithModel(model), WithVideoGeneration(aspect))
 	if err != nil {
 		var modelErr *ModelSelectionError
-		if errors.As(err, &modelErr) {
+		if errors.As(err, &modelErr) || AsCircuitOpen(err) != nil {
 			return nil, err
 		}
 		return nil, &VideoError{Code: VideoErrorUpstream, Message: "Gemini could not start video generation: " + err.Error()}
@@ -824,6 +824,9 @@ func (c *Client) StartVideoJob(prompt, model string, aspect VideoAspectRatio) (V
 	resolved, err := c.ResolveModel(model)
 	if err != nil {
 		return VideoJob{}, err
+	}
+	if blocked := c.GenerationRestriction(); blocked != nil {
+		return VideoJob{}, blocked
 	}
 	return c.videoJobStore().start(prompt, resolved.ID, aspect)
 }

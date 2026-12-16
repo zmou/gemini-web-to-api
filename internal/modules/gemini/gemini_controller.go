@@ -149,6 +149,9 @@ func (h *GeminiController) HandleV1BetaGenerateContent(c fiber.Ctx) error {
 
 	response, err := h.service.GenerateContent(ctx, model, req)
 	if err != nil {
+		if blocked := providers.AsCircuitOpen(err); blocked != nil {
+			return server.SendCircuitOpen(c, blocked)
+		}
 		if err.Error() == "empty content" {
 			return c.Status(fiber.StatusBadRequest).JSON(common.ErrorToResponse(err, "invalid_request_error"))
 		}
@@ -201,7 +204,9 @@ func (h *GeminiController) HandleV1BetaStreamGenerateContent(c fiber.Ctx) error 
 			return common.SendStreamChunk(w, h.log, resp) == nil
 		})
 		if err != nil {
-			h.log.Error("GenerateContentStream failed", zap.Error(err), zap.String("model", model))
+			if providers.AsCircuitOpen(err) == nil {
+				h.log.Error("GenerateContentStream failed", zap.Error(err), zap.String("model", model))
+			}
 			if useSSE {
 				_ = common.SendSSEEvent(w, h.log, common.ErrorToResponse(err, "api_error"))
 			} else {
@@ -239,6 +244,9 @@ func (h *GeminiController) HandleDeepResearch(c fiber.Ctx) error {
 
 	response, err := h.service.DeepResearch(ctx, req)
 	if err != nil {
+		if blocked := providers.AsCircuitOpen(err); blocked != nil {
+			return server.SendCircuitOpen(c, blocked)
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(common.ErrorToResponse(err, "api_error"))
 	}
 
@@ -270,7 +278,8 @@ func (h *GeminiController) HandleDeepResearchStream(c fiber.Ctx) error {
 		err := h.service.DeepResearchStream(ctx, req, func(ev dto.DeepResearchStreamEvent) bool {
 			return common.SendSSEEvent(w, h.log, ev)
 		})
-		if err != nil {
+		// The research provider has already emitted the cooldown event.
+		if err != nil && providers.AsCircuitOpen(err) == nil {
 			errEv := dto.DeepResearchStreamEvent{Event: "error", Error: err.Error()}
 			_ = common.SendSSEEvent(w, h.log, errEv)
 		}
@@ -343,6 +352,9 @@ func (h *GeminiController) HandleInteractionCreate(c fiber.Ctx) error {
 		return nil
 	}
 
+	if blocked := h.service.Client().GenerationRestriction(); blocked != nil {
+		return server.SendCircuitOpen(c, blocked)
+	}
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(common.ErrorToResponse(err, "internal_error"))
@@ -407,6 +419,9 @@ func (h *GeminiController) HandlePredictLongRunning(c fiber.Ctx) error {
 	}
 	operation, err := h.service.StartVideoOperation(c.Params("model"), req)
 	if err != nil {
+		if blocked := providers.AsCircuitOpen(err); blocked != nil {
+			return server.SendCircuitOpen(c, blocked)
+		}
 		h.log.Warn("Start video operation failed", zap.Error(err))
 		return videoRequestError(c, err)
 	}

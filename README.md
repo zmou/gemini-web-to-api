@@ -235,6 +235,8 @@ Image, video and music generation report no token counts.
 | `GEMINI_CONCURRENCY_WAIT_SECONDS` | ❌ No | `120` | How long a request waits for a free slot before it is rejected |
 | `GEMINI_MIN_GAP_MS`       | ❌ No    | `0`     | Lower bound of the random pause before each upstream call          |
 | `GEMINI_MAX_GAP_MS`       | ❌ No    | `0`     | Upper bound of the random pause before each upstream call; `0` disables the pacing |
+| `GEMINI_CIRCUIT_BREAKER_SECONDS` | ❌ No | `120` | Initial pause after a Google verification redirect, in seconds. `0` disables the pause. |
+| `GEMINI_CIRCUIT_BREAKER_MAX_SECONDS` | ❌ No | `900` | Maximum pause in seconds, at least the initial pause. |
 | `GEMINI_DEBUG_STREAM`     | ❌ No    | —       | Set to `1` to log every StreamGenerate chunk (for capturing new Gemini Web failure shapes) |
 | `PORT`                    | ❌ No    | `4981`  | Server port                                                      |
 | `RATE_LIMIT_ENABLED`      | ❌ No    | `false` | Enable or disable rate limiting                                  |
@@ -278,6 +280,28 @@ streamed answer keeps its slot until the stream ends. The concurrency limit runs
 before the pacer, so with `GEMINI_MAX_CONCURRENT=1` only one request is ever
 inside the pacer and the spacing needs no queue of its own.
 
+### Google verification cooldown
+
+When a generation request redirects to `www.google.com/sorry/index`, the server
+stops that request and pauses new generation across all models and protocols
+using the same Gemini client. A plain HTTP 405, 403 or 429 does not trigger a
+pause. During the pause, new inference requests receive HTTP `503` with
+`Retry-After` in seconds and error code `google_verification_required`. An
+already open stream reports the wait in its usual error event. Model lists,
+job status, downloads and cookie management remain available.
+
+After the pause, one real generation request checks recovery, with one attempt.
+Other requests are asked to retry in 15 seconds. A successful generation resets
+the delay. Another verification redirect doubles it (by default 2, 4, 8, then
+15 minutes). An inconclusive check, such as a timeout, waits 15 seconds or the
+initial delay, whichever is shorter, without increasing the delay. There is no
+background probe. Complete any required Google verification manually.
+
+The cooldown is local to the process. A restart or a validated switch to a
+different login via `/admin/cookies` clears it. Routine cookie rotation keeps
+it. Setting `GEMINI_CIRCUIT_BREAKER_SECONDS=0` disables the cooldown while
+still stopping verification redirects without retrying them.
+
 ### Updating cookies from a browser extension (`GEMINI_COOKIE_API_KEY`)
 
 Set `GEMINI_COOKIE_API_KEY` to a long random value to let a browser extension
@@ -298,7 +322,7 @@ curl -X POST http://localhost:4981/admin/cookies \
 - The pushed session is verified against Google before it replaces the live one;
   a bad header returns `4xx` and leaves the current session untouched. The
   token is compared in constant time.
-- Pushing the `__Secure-1PSIDTS` of a healthy live session returns `200` with
+- Pushing the same `__Secure-1PSID` and `__Secure-1PSIDTS` pair for a healthy session returns `200` with
   `{"status":"noop"}` and does **not** contact Google, so extensions can push on
   every cookie change. If the session is unhealthy, the push is verified again,
   so re-pushing can recover it.

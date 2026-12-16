@@ -50,6 +50,7 @@ type Client struct {
 	refreshInterval  time.Duration
 	stopRefresh      chan struct{}
 	maxRetries       int
+	breaker          *generationBreaker
 	cachedModels     []geminiModel
 	defaultTemporary bool
 
@@ -142,6 +143,8 @@ func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.C
 	if refreshIntervalMinutes <= 0 {
 		refreshIntervalMinutes = defaultRefreshIntervalMinutes
 	}
+	breaker := newGenerationBreaker(time.Duration(cfg.Gemini.CircuitBreakerSeconds)*time.Second,
+		time.Duration(cfg.Gemini.CircuitBreakerMaxSeconds)*time.Second, log)
 
 	return &Client{
 		httpClient:             client,
@@ -153,6 +156,7 @@ func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.C
 		refreshInterval:        time.Duration(refreshIntervalMinutes) * time.Minute,
 		stopRefresh:            make(chan struct{}),
 		maxRetries:             cfg.Gemini.MaxRetries,
+		breaker:                breaker,
 		log:                    log,
 		defaultTemporary:       cfg.Gemini.Temporary,
 		firstResponseTimeout:   time.Duration(cfg.Gemini.FirstResponseTimeoutSeconds) * time.Second,
@@ -645,6 +649,17 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		c.generationID = strings.ToUpper(uuid.NewString())
 	}
 	selectedModel, modelErr := resolveGeminiModel(config.Model, c.cachedModels)
+	if c.at == "" {
+		c.mu.Unlock()
+		return nil, errors.New("client not initialized")
+	}
+	if modelErr != nil {
+		c.mu.Unlock()
+		return nil, modelErr
+	}
+	// Take the permit and the session snapshot together so an admin cookie
+	// swap cannot pair an old request with the new session's breaker version.
+	permit, err := c.breaker.begin()
 	at := c.at
 	cookieHdr := c.cookieHeader
 	buildLabel := c.buildLabel
@@ -652,16 +667,17 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	language := c.language
 	generationID := c.generationID
 	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	succeeded := false
+	if permit.probe {
+		defer func() { permit.finish(succeeded) }()
+	}
 	if language == "" {
 		language = "en"
 	}
 
-	if at == "" {
-		return nil, errors.New("client not initialized")
-	}
-	if modelErr != nil {
-		return nil, modelErr
-	}
 	c.log.Debug("Selected Gemini model", zap.String("requested", config.Model),
 		zap.String("model", selectedModel.ID), zap.String("model_id", selectedModel.ModelID),
 		zap.Int("capacity", selectedModel.Capacity), zap.Int("capacity_field", selectedModel.CapacityField),
@@ -727,12 +743,12 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 
 	maxAttempts := c.maxRetries
 	// A retried video/music request could start (and bill) a second generation.
-	if maxAttempts <= 0 || config.Video != nil || config.Music != nil {
+	if maxAttempts <= 0 || permit.probe || config.Video != nil || config.Music != nil {
 		maxAttempts = 1
 	}
 
 	// Use a plain http.Client to avoid cookie accumulation issues with the req library
-	plainClient := &http.Client{Timeout: 5 * time.Minute}
+	plainClient := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: checkGenerateRedirect}
 
 	totalStart := time.Now()
 
@@ -762,7 +778,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 
 		httpReq, err := http.NewRequestWithContext(ctx, "POST", generateURL, strings.NewReader(formBody))
 		if err != nil {
-			lastErr = fmt.Errorf("failed to build generate request: %w", err)
+			lastErr = fmt.Errorf("failed to build generate request: %w", safeGenerateNetworkError(err))
 			continue
 		}
 		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
@@ -777,15 +793,31 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 			httpReq.Header.Set("Cookie", cookieHdr)
 		}
 
+		if err := permit.check(); err != nil {
+			return nil, err
+		}
 		httpResp, err := plainClient.Do(httpReq)
 		httpDuration := time.Since(httpStart)
 		if err != nil {
+			if errors.Is(err, errGoogleVerificationRequired) {
+				if c.breaker != nil {
+					return nil, permit.block()
+				}
+				c.log.Warn("Gemini Web access restricted",
+					zap.String("reason", "google_verification_required"),
+					zap.String("redirect_host", googleVerificationHost),
+					zap.String("redirect_path", googleVerificationPath),
+					zap.Int("attempt", attempt),
+					zap.Bool("retryable", false),
+				)
+				return nil, errGoogleVerificationRequired
+			}
+			lastErr = safeGenerateNetworkError(err)
 			c.log.Warn("Generate request failed, will retry",
-				zap.Error(err),
+				zap.Error(lastErr),
 				zap.Duration("http_duration", httpDuration),
 				zap.Int("attempt", attempt),
 			)
-			lastErr = err
 			continue
 		}
 		if httpResp.StatusCode != http.StatusOK {
@@ -794,7 +826,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 			lastErr = fmt.Errorf("generate failed with status: %d", httpResp.StatusCode)
 			c.log.Warn("Generate returned non-200",
 				zap.Int("status", httpResp.StatusCode),
-				zap.String("body_snippet", string(bodySnippet)),
+				zap.String("response_type", http.DetectContentType(bodySnippet)),
 				zap.Int("attempt", attempt),
 			)
 			if httpResp.StatusCode >= 500 {
@@ -814,6 +846,10 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
+			}
+			var bard *bardError
+			if !errors.As(err, &bard) && !errors.Is(err, errStreamStalled) {
+				err = fmt.Errorf("failed to read generate response: %w", safeGenerateNetworkError(err))
 			}
 			lastErr = annotateAttachmentError(err, len(uploadedFiles))
 			c.log.Warn("Gemini stream failed, retrying like Redo",
@@ -906,6 +942,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				result.Images[i].B64JSON = encoded
 			}
 		}
+		succeeded = true
 		return result, nil
 	}
 

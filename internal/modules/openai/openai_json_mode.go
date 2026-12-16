@@ -8,6 +8,7 @@ import (
 
 	"gemini-web-to-api/internal/commons/utils"
 	"gemini-web-to-api/internal/modules/openai/dto"
+	"gemini-web-to-api/internal/modules/providers"
 
 	"go.uber.org/zap"
 )
@@ -209,26 +210,29 @@ func jsonTypeMatches(want, actual string) bool {
 // request is repaired through the tool bridge). A repair is another request on
 // the user's Google account, so a reply that is still invalid afterwards is
 // returned raw, with a warning, instead of being retried again.
-func (s *OpenAIService) ensureJSONReply(req dto.ChatCompletionRequest, prompt, text string, schema json.RawMessage, regenerate func(string) (string, error)) string {
+func (s *OpenAIService) ensureJSONReply(req dto.ChatCompletionRequest, prompt, text string, schema json.RawMessage, regenerate func(string) (string, error)) (string, error) {
 	cleaned, err := validateJSONReply(text, schema)
 	if err == nil {
-		return cleaned
+		return cleaned, nil
 	}
 	s.log.Debug("response_format reply was not valid JSON",
 		zap.String("model", req.Model), zap.Error(err))
 
 	repaired, regenErr := regenerate(repairJSONPrompt(prompt, schema, err))
 	if regenErr != nil {
+		if blocked := providers.AsCircuitOpen(regenErr); blocked != nil {
+			return "", blocked
+		}
 		s.log.Warn("response_format repair request failed; returning the raw reply",
 			zap.String("model", req.Model), zap.Error(regenErr))
-		return text
+		return text, nil
 	}
 
 	cleaned, retryErr := validateJSONReply(repaired, schema)
 	if retryErr != nil {
 		s.log.Warn("Gemini reply still does not match response_format after one repair attempt; returning the raw reply",
 			zap.String("model", req.Model), zap.Error(retryErr))
-		return text
+		return text, nil
 	}
-	return cleaned
+	return cleaned, nil
 }
